@@ -8,7 +8,7 @@ Rectangle {
   required property var modelData
   property var context: null
   property bool large: false
-  readonly property bool playable: modelData.type === "song" || modelData.type === "video"
+  readonly property bool playable: modelData.type === "song" || modelData.type === "video" || modelData.type === "local"
   readonly property bool timed: playable || modelData.type === "queue"
   readonly property bool current: modelData.type === "queue" ? modelData.current === true
     : playable && app.song !== null && app.song.videoId === modelData.id
@@ -174,7 +174,7 @@ Rectangle {
       tip: "Play next"
       iconSize: 15
       iconColor: Theme.ink
-      onClicked: app.action("add", [row.modelData.id])
+      onClicked: app.action(row.modelData.type === "local" ? "addlocal" : "add", [row.modelData.id])
     }
   }
   Row {

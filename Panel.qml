@@ -10,8 +10,8 @@ import "views"
 import "js/Format.js" as Format
 
 // Player popup plus the pill label, styled after the "Mini Player" design:
-// dark glass with a warm glow, a segmented tab bar (Now, Search, Library, Home)
-// and Settings (the YouTube Music login). Albums, artists and playlists open as
+// dark glass with a warm glow, a segmented tab bar (Now, Search, Library, Home,
+// Local) and Settings (the YouTube Music login). Albums, artists and playlists open as
 // a page on top of the tab. Everything talks to the ytm-bar service
 // (bin/ytm-bar daemon) over HTTP; now-playing is polled from GET /song.
 Panel {
@@ -45,7 +45,7 @@ Panel {
   property bool lyricsLoading: false
   property string lyricsError: ""
   // Fetched only while the lyrics are shown, so playing songs sends nothing anywhere.
-  readonly property string lyricsFor: song && lyricsShown ? song.videoId : ""
+  readonly property string lyricsFor: song && lyricsShown && !song.local ? song.videoId : ""
   onLyricsForChanged: loadLyrics()
   // Settings → Lyrics from LRCLIB (off by default): look the song up again when it changes.
   readonly property bool lyricsFromLrclib: player.lrclib === true
@@ -75,14 +75,17 @@ Panel {
   property int dragOver: -1
   property string message: ""
 
-  // "now", "search", "library", "home" or "settings".
+  // "now", "search", "library", "home", "local" or "settings".
   property string tab: "now"
   // The mini player in place of the full card (Settings → Compact view, the
   // collapse button in the header, or a click on the cover).
   // Decided when the popup opens, so changing the setting doesn't resize the
   // open card; a tab shortcut, ⤢ or the song going away bring the full card.
   property bool compact: false
-  onSongChanged: if (!song) compact = false
+  onSongChanged: {
+    if (!song) compact = false
+    if (song && song.local) lyricsShown = false
+  }
   // The service's settings (view size among them), read once it's reachable.
   onStatusChanged: if (status !== "offline") refreshPlayer()
   // Open album/artist/playlist pages, newest last; Back pops one.
@@ -109,6 +112,16 @@ Panel {
   property string libraryError: ""
   property bool libraryLoading: false
   property bool libraryLoaded: false
+
+  // Local files scanned from ~/Music.
+  property var localTracks: []
+  property string localQuery: ""
+  property int localScannedAt: 0
+  property string localError: ""
+  property bool localScanning: false
+  property bool localLoaded: false
+  property bool localCached: false
+  property int localScanSeq: 0
 
   property var account: ({ loggedIn: false, name: "", handle: "", photo: "" })
   property bool loginBusy: false
@@ -183,7 +196,8 @@ Panel {
     { value: "now", label: "Playing" },
     { value: "search", label: "Search" },
     { value: "library", label: "Saved" },
-    { value: "home", label: "For you" }
+    { value: "home", label: "For you" },
+    { value: "local", label: "Local" }
   ]
   readonly property var filters: [
     { value: "all", label: "All" },
@@ -210,6 +224,7 @@ Panel {
     if (root.homeSections.length === 0 && !root.homeLoading) root.loadHome()
     if (root.player.loggedIn && !root.libraryLoaded && !root.libraryLoading) root.loadLibrary()
     root.loadSearchStart()
+    root.loadLocal()
   }
   function openFromHotkey() {
     root.open()
@@ -487,6 +502,10 @@ Panel {
       root.loadSearchStart()
       Qt.callLater(function() { searchView.field.forceActiveFocus() })
     }
+    if (name === "local") {
+      root.loadLocal()
+      Qt.callLater(function() { localView.field.forceActiveFocus() })
+    }
   }
 
   function openPage(entry) {
@@ -523,6 +542,8 @@ Panel {
         root.action("playall", [context.type, context.id, String(entry.index)])
       else
         root.action("play", [entry.id])
+    } else if (entry.type === "local") {
+      root.action("playlocal", [entry.id])
     } else {
       root.openPage(entry)
     }
@@ -557,6 +578,40 @@ Panel {
     root.searchError = ""
     root.searchSeq++
     searchView.field.text = ""
+  }
+
+  // Local files in ~/Music: show the saved list at once, then scan if changed.
+  function loadLocalCache() {
+    if (root.localCached) return
+    root.localCached = true
+    root.call("local", [], function(result) {
+      if (!result.ok || root.localLoaded) return
+      root.localTracks = result.tracks || []
+      root.localScannedAt = result.scannedAt || 0
+    })
+  }
+
+  function scanLocal() {
+    if (root.localScanning) return
+    root.localScanning = true
+    root.localError = ""
+    var seq = ++root.localScanSeq
+    root.call("localscan", [], function(result) {
+      if (seq !== root.localScanSeq) return
+      root.localScanning = false
+      if (!result.ok) {
+        root.localError = result.error || "Couldn't scan ~/Music"
+        return
+      }
+      root.localTracks = result.tracks || []
+      root.localScannedAt = result.scannedAt || 0
+      root.localLoaded = true
+    })
+  }
+
+  function loadLocal() {
+    root.loadLocalCache()
+    root.scanLocal()
   }
 
   function loadHome() {
@@ -813,7 +868,7 @@ Panel {
     function next(): void { root.action("next") }
     function previous(): void { root.action("previous") }
     function like(): void { root.action("like") }
-    // omarchy-shell crsstha.ytmusic show home|search|library|now|settings
+    // omarchy-shell crsstha.ytmusic show home|search|library|now|local|settings
     function show(tab: string): void {
       root.open()
       if (tab !== "now") root.compact = false
@@ -976,6 +1031,11 @@ Panel {
 
           SearchView {
             id: searchView
+            app: root
+          }
+
+          LocalView {
+            id: localView
             app: root
           }
 

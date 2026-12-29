@@ -15,6 +15,27 @@ function hueOf(text) {
   return h / 360
 }
 
+// Type-to-filter over the local library: every word must appear in the title
+// or folder path, so "daft lucky" finds a file in the Daft Punk folder.
+function filterLocal(tracks, query) {
+  var list = Array.isArray(tracks) ? tracks : []
+  var text = String(query === undefined || query === null ? "" : query).slice(0, 200).trim()
+  if (text === "") return list
+  var terms = text.toLowerCase().split(/\s+/)
+  var out = []
+  for (var i = 0; i < list.length; i++) {
+    var t = list[i]
+    if (!t) continue
+    var hay = (String(t.title || "") + " " + String(t.subtitle || "")).toLowerCase()
+    var hit = true
+    for (var j = 0; j < terms.length; j++) {
+      if (hay.indexOf(terms[j]) < 0) { hit = false; break }
+    }
+    if (hit) out.push(t)
+  }
+  return out
+}
+
 // An icon for a mood or genre tile and page, from its name.
 function moodIcon(title) {
   var t = (title || "").toLowerCase()

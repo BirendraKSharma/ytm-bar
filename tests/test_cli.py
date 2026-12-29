@@ -66,17 +66,17 @@ class FakeResponse:
         self.asked = size
         return self.body if size < 0 else self.body[:size]
 synced = [{"syncedLyrics": "[00:01.00]Hi", "duration": 129}]
-real_urlopen = bar.urllib.request.urlopen
+real_open = bar.LRCLIB_OPENER.open
 try:
     small = FakeResponse(json.dumps(synced).encode())
-    bar.urllib.request.urlopen = lambda *a, **k: small
+    bar.LRCLIB_OPENER.open = lambda *a, **k: small
     assert bar.lrclib_search({"track_name": "x"}) == synced
     assert small.asked == bar.LRCLIB_MAX_BYTES + 1  # never an unbounded read
     big = FakeResponse(b"[" + b" " * bar.LRCLIB_MAX_BYTES + b"]")
-    bar.urllib.request.urlopen = lambda *a, **k: big
+    bar.LRCLIB_OPENER.open = lambda *a, **k: big
     assert bar.lrclib_search({"track_name": "x"}) == []
 finally:
-    bar.urllib.request.urlopen = real_urlopen
+    bar.LRCLIB_OPENER.open = real_open
 
 # Login headers: Chromium's name/value lines and the raw "name: value" form.
 chromium = ":authority\nmusic.youtube.com\n:method\nPOST\naccept\n*/*\ncookie\nSID=a; b=c\nx-goog-authuser\n0\n"
@@ -152,6 +152,191 @@ with tempfile.TemporaryDirectory() as tmp:
     bar.save_ytdl_answer("../../etc/x")  # never a path outside the folder
     assert list(bar.YTDL_CACHE.iterdir()) == []
 
+# Local music: ~/Music scanned recursively, cached, and kept inside it.
+with tempfile.TemporaryDirectory() as tmp:
+    old_home, old_library = os.environ.get("HOME"), bar.LOCAL_LIBRARY
+    os.environ["HOME"] = tmp
+    bar.LOCAL_LIBRARY = Path(tmp, "state/ytm-bar/local-library.json")
+    try:
+        root = Path(tmp, "Music")
+        (root / "alpha").mkdir(parents=True)
+        (root / "Zed.mp3").write_text("x")
+        (root / "alpha" / "Beta Song.FLAC").write_text("x")
+        (root / "alpha" / "notes.txt").write_text("x")
+        (root / ".hidden.mp3").write_text("x")
+        (root / ".secret").mkdir()
+        (root / ".secret" / "HiddenDir.ogg").write_text("x")
+        (root / "link.mp3").symlink_to(root / "Zed.mp3")
+        (root / "linkdir").symlink_to(root / "alpha", target_is_directory=True)
+
+        tracks = bar.scan_local_music(root)
+        assert [t["title"] for t in tracks] == ["Beta Song", "Zed"]
+        assert [t["path"] for t in tracks] == [str(root / "alpha" / "Beta Song.FLAC"),
+                                               str(root / "Zed.mp3")]
+        rows = bar.local_rows(tracks)
+        assert rows[0]["type"] == "local" and bar.is_local_id(rows[0]["id"])
+        assert rows[0]["subtitle"] == "Local file · alpha"
+        assert rows[1]["subtitle"] == "Local file"
+        assert rows[1]["id"] == bar.local_id(str(root / "Zed.mp3"))
+        track = bar.local_track(tracks[0]["path"])
+        assert track["local"] is True and track["path"] == tracks[0]["path"]
+        assert track["artist"] == "Local file" and track["album"] == "alpha"
+        assert bar.track_id_of_filename(tracks[0]["path"]) == bar.local_id(tracks[0]["path"])
+        assert bar.track_id_of_filename("/music/a?v=12rsVkwSsXU.mp3") == \
+            bar.local_id("/music/a?v=12rsVkwSsXU.mp3")
+        assert bar.track_id_of_filename(bar.WATCH_URL + "12rsVkwSsXU") == "12rsVkwSsXU"
+        assert bar.clean_local_path(tracks[0]["path"]) == tracks[0]["path"]
+        assert bar.clean_local_path("relative.mp3") == ""
+        assert bar.clean_local_path(str(root / "alpha" / "notes.txt")) == ""
+        assert bar.clean_local_path(str(root / ("a" * 5000 + ".mp3"))) == ""
+        assert bar.clean_local_path("/tmp/a\nb.mp3") == ""
+
+        sig = bar.local_signature(root)
+        bar.write_private(bar.LOCAL_LIBRARY, json.dumps(
+            {"v": 1, "signature": sig, "scannedAt": 123, "tracks": tracks}))
+        cache = bar.read_local_cache()
+        assert cache["tracks"] == tracks and cache["scannedAt"] == 123
+        assert bar.find_local_track(bar.local_id(str(root / "Zed.mp3"))) == tracks[1]
+        assert bar.find_local_track("local-0000000000000000") is None
+
+        # A cache file can't point outside ~/Music or smuggle control characters.
+        bar.write_private(bar.LOCAL_LIBRARY, json.dumps(
+            {"signature": "old", "scannedAt": "bad", "tracks": [
+                {"path": str(root / "Zed.mp3"), "title": "Zed\nTitle"},
+                {"path": str(Path(tmp, "outside.mp3"))},
+                {"path": "relative.mp3"},
+                {"path": str(root / "alpha" / "notes.txt")},
+                "nope"]}))
+        cache = bar.read_local_cache()
+        assert [t["title"] for t in cache["tracks"]] == ["Zed Title"]
+        assert cache["signature"] == "old" and cache["scannedAt"] == 0
+
+        # Adding a file changes the directory signature, without reading audio.
+        (root / "New.m4a").write_text("x")
+        assert bar.local_signature(root) != sig
+    finally:
+        if old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = old_home
+        bar.LOCAL_LIBRARY = old_library
+
+# Local playback, queueing and session restore, with a stand-in for mpv.
+class FakeMpv:
+    def __init__(self):
+        self.items, self.pos = [], 0
+        self.props = {"pause": True, "time-pos": 0, "duration": 100}
+    def get(self, name, default=None):
+        if name == "playlist":
+            return [{"filename": item["filename"], "current": i == self.pos}
+                    for i, item in enumerate(self.items)]
+        if name == "idle-active":
+            return not self.items
+        if name == "playlist-pos":
+            return self.pos
+        return self.props.get(name, default)
+    def set(self, name, value):
+        if name == "playlist-pos":
+            self.pos = value
+        else:
+            self.props[name] = value
+    def command(self, name, *args):
+        if name == "loadfile":
+            filename, mode = args[0], args[1]
+            item = {"filename": filename}
+            if mode == "replace":
+                self.items, self.pos = [item], 0
+            elif mode == "append-play":
+                self.items.append(item)
+                self.pos = len(self.items) - 1
+            elif mode == "insert-next":
+                self.items.insert(self.pos + 1, item)
+            elif mode == "append":
+                self.items.append(item)
+        elif name == "playlist-next":
+            self.pos = min(self.pos + 1, len(self.items) - 1)
+        elif name == "playlist-play-index":
+            self.pos = args[0]
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    old_home, old_state = os.environ.get("HOME"), bar.STATE_FILE
+    old_session, old_library = bar.SESSION_FILE, bar.LOCAL_LIBRARY
+    os.environ["HOME"] = tmp
+    bar.STATE_FILE = Path(tmp, "state/ytm-bar/state.json")
+    bar.SESSION_FILE = bar.STATE_FILE.parent / "session.json"
+    bar.LOCAL_LIBRARY = bar.STATE_FILE.parent / "local-library.json"
+    try:
+        root = Path(tmp, "Music")
+        root.mkdir()
+        one, two = root / "One.mp3", root / "Two.flac"
+        one.write_text("x")
+        two.write_text("x")
+
+        def attach(player):
+            fake = FakeMpv()
+            player.mpv = fake
+            player.player = lambda start=True: fake
+            return fake
+
+        player = bar.Player()
+        rows = player.localscan([])["tracks"]
+        id1, id2 = rows[0]["id"], rows[1]["id"]
+        assert [row["title"] for row in rows] == ["One", "Two"]
+        fake = attach(player)
+        player.playlocal([id1])
+        assert [item["filename"] for item in fake.items] == [str(one)]
+        assert fake.get("pause") is False
+        assert player.current()[0]["videoId"] == id1 and player.song([])["local"] is True
+        for call in (lambda: player.lyrics([]), lambda: player.rate("LIKE")):
+            try:
+                call()
+                raise AssertionError("local file should not be rated or sent for lyrics")
+            except bar.ApiError as e:
+                assert "local" in str(e).lower()
+
+        player.addlocal([id2])
+        assert [item["filename"] for item in fake.items] == [str(one), str(two)]
+        queue = player.queue([])["queue"]
+        assert [row["title"] for row in queue] == ["One", "Two"]
+        assert queue[1]["artist"] == "Local file"
+        player.next([])
+        assert player.current()[0]["videoId"] == id2
+        try:
+            player.next([])  # the last local file: there is no radio to fetch
+            raise AssertionError("next on the last local file should stop at the end")
+        except bar.ApiError as e:
+            assert "end of the queue" in str(e)
+        fake.props["time-pos"] = 42.3
+        player.save_session()
+        session = json.loads(bar.SESSION_FILE.read_text())
+        assert session["queue"] == [id1, id2] and session["index"] == 1
+        assert session["position"] == 42.3
+        assert session["tracks"][id2]["local"] is True and session["tracks"][id2]["path"] == str(two)
+
+        restored = bar.Player()
+        fake2 = attach(restored)
+        restored.restore_session()
+        assert [item["filename"] for item in fake2.items] == [str(one), str(two)]
+        assert fake2.pos == 1 and fake2.get("pause") is True
+        assert restored.current()[0]["videoId"] == id2
+        assert restored._resuming == (id2, 42.3)
+
+        # A local file gone from disk is skipped when the queue comes back.
+        two.unlink()
+        skipped = bar.Player()
+        fake3 = attach(skipped)
+        skipped.restore_session()
+        assert [item["filename"] for item in fake3.items] == [str(one)]
+        assert fake3.pos == 0 and fake3.get("pause") is True
+        assert skipped.current()[0]["videoId"] == id1 and skipped._resuming is None
+    finally:
+        if old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = old_home
+        bar.STATE_FILE, bar.SESSION_FILE, bar.LOCAL_LIBRARY = old_state, old_session, old_library
+
 # write_private: a new file and folder only this user can open, whatever the umask.
 with tempfile.TemporaryDirectory() as tmp:
     old = os.umask(0o022)
@@ -188,6 +373,8 @@ with tempfile.TemporaryDirectory() as home:
     assert cli("open", "song", "x")[1]["error"] == bar.USAGE["open"]
     assert cli("playall", "album")[1]["error"] == bar.USAGE["playall"]
     assert cli("play")[1]["error"] == "Usage: ytm-bar play VIDEO_ID"
+    assert cli("playlocal")[1]["error"] == "Usage: ytm-bar playlocal ID"
+    assert cli("addlocal")[1]["error"] == "Usage: ytm-bar addlocal ID"
     assert cli("dance")[1]["code"] == "failed"
 
     # What an older version left with umask 022: readable by other accounts.
@@ -305,6 +492,32 @@ with tempfile.TemporaryDirectory() as home:
         assert cli("recentadd")[1]["code"] == "failed"
         assert cli("open", "mood")[1]["code"] == "failed" and cli("playall", "mood", "x")[1]["code"] == "failed"
 
+        # Local files: local shows the cache, localscan rescans only when changed.
+        assert cli("local") == (0, {"ok": True, "tracks": [], "scannedAt": 0, "root": "~/Music"})
+        music = Path(home, "Music")
+        (music / "Set").mkdir(parents=True)
+        (music / "One.mp3").write_text("x")
+        (music / "Set" / "Two.opus").write_text("x")
+        code, found = cli("localscan")
+        assert code == 0 and found["ok"] and found["changed"] is True
+        assert [t["title"] for t in found["tracks"]] == ["One", "Two"]
+        assert [t["subtitle"] for t in found["tracks"]] == ["Local file", "Local file · Set"]
+        assert found["scannedAt"] > 0 and found["root"] == "~/Music" and len(found["tracks"]) == 2
+        library_file = state_dir / "local-library.json"
+        assert mode(library_file) == 0o600
+        assert cli("local") == (0, {"ok": True, "tracks": found["tracks"],
+                                     "scannedAt": found["scannedAt"], "root": "~/Music"})
+        code, again = cli("localscan")
+        assert code == 0 and again["changed"] is False and again["tracks"] == found["tracks"]
+        (music / "Three.flac").write_text("x")
+        code, more = cli("localscan")
+        assert code == 0 and more["changed"] is True
+        assert [t["title"] for t in more["tracks"]] == ["One", "Three", "Two"]
+        assert cli("playlocal", "local-0000000000000000")[1] == {
+            "ok": False, "code": "failed", "error": "That local song isn't in ~/Music any more"}
+        assert cli("addlocal", "../../etc/x.mp3")[1]["code"] == "failed"
+        assert not Path(home, "ytm-bar/mpv.sock").exists()
+
         # Boost raises the limit to 150; turning it off brings the volume back to 100.
         assert cli("boost") == (0, {"ok": True})
         assert cli("volume", "140") == (0, {"ok": True}) and cli("state")[1]["volume"] == 140
@@ -354,6 +567,7 @@ with tempfile.TemporaryDirectory() as home:
 spec = spec_from_loader("ytm_tui", SourceFileLoader("ytm_tui", str(Path(CLI).parent / "ytm-tui")))
 tui = module_from_spec(spec)
 spec.loader.exec_module(tui)
+assert len(tui.TABS) == 5 and tui.TABS[-1] == ("local", "Local")
 assert tui.read_keys("a\r\x1b[A\x1b\x7f\t\x1b[Z") == ["a", "enter", "up", "esc", "backspace", "tab", "shift-tab"]
 assert tui.read_keys("\x1b[<0;20;2M\x1b[<65;3;4M") == [("mouse", 0, 19, 1, True), ("mouse", 65, 2, 3, True)]
 assert tui.text_width("夜に駆ける") == 10 and tui.clip("夜に駆ける", 6) == "夜に…"

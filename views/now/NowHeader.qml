@@ -65,6 +65,7 @@ Item {
     anchors.rightMargin: 18
     anchors.verticalCenter: cover.verticalCenter
     spacing: 2
+    visible: !(app.song && app.song.local)
 
     IconButton {
       icon: "playlistAdd"

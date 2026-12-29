@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """ytm-tui — the Mini Player in a terminal. Same tabs and controls as the bar
-popup (Playing, Search, Saved, For you, Settings), driven by the ytm-bar service.
+popup (Playing, Search, Saved, For you, Local, Settings), driven by the ytm-bar service.
 
 Keys (also shown at the bottom):
-  1-4 / Tab      Playing, Search, Saved, For you   ,  Settings
+  1-5 / Tab      Playing, Search, Saved, For you, Local   ,  Settings
   space          play / pause      n / p   next / previous
   ← / →          seek 5 s          + / -   volume
   m  mute        s  shuffle        r  repeat       l / d  like / dislike
   ↑ ↓ / j k      move              Enter   play or open        a  play next
   On Up next:    x remove   u play next   J / K move down / up
   /              search            Esc / Backspace  back        q  quit
+  Local:         type to filter    Enter play      a  play next
 The mouse works too: click tabs, rows and controls; scroll lists.
 """
 
@@ -72,7 +73,8 @@ ICON = {
 }
 CAP_LEFT, CAP_RIGHT = "", ""  # rounded ends, for pills
 
-TABS = [("now", "Playing"), ("search", "Search"), ("library", "Saved"), ("home", "For you")]
+TABS = [("now", "Playing"), ("search", "Search"), ("library", "Saved"), ("home", "For you"),
+        ("local", "Local")]
 FILTERS = [("all", "All"), ("songs", "Songs"), ("albums", "Albums"), ("artists", "Artists"),
            ("playlists", "Playlists"), ("videos", "Videos")]
 SLEEP = [("off", "Off"), ("15", "15 min"), ("30", "30 min"), ("60", "1 hr"), ("end", "End of song")]
@@ -333,6 +335,10 @@ class App:
         self.search_seq = 0
         self.home = None
         self.library = None
+        self.local_tracks = None
+        self.local_scanning = False
+        self.local_error = ""
+        self.local_query = ""
         self.settings_row = 0
         self.settings_col = {0: 0, 1: 0}
         self.art = Art(self.dirty.set)
@@ -453,6 +459,43 @@ class App:
                 self.account = result
         self.run_bg(go)
 
+    def load_local(self):
+        if self.local_scanning:
+            return
+        self.local_scanning = True
+        self.local_error = ""
+        def go():
+            cached = call("local", timeout=15)
+            with self.lock:
+                if cached.get("ok") and self.local_tracks is None:
+                    self.local_tracks = cached.get("tracks", [])
+                    self.dirty.set()
+            result = call("localscan", timeout=25)
+            with self.lock:
+                self.local_scanning = False
+                if result.get("ok"):
+                    self.local_tracks = result.get("tracks", [])
+                    self.local_error = ""
+                else:
+                    self.local_error = result.get("error", "Couldn't scan ~/Music")
+                    if self.local_tracks is None:
+                        self.local_tracks = []
+                self.dirty.set()
+        self.run_bg(go)
+
+    def local_rows(self):
+        tracks = self.local_tracks or []
+        text = self.local_query.strip().lower()
+        if not text:
+            return tracks
+        terms = text.split()
+        rows = []
+        for track in tracks:
+            hay = ((track.get("title") or "") + " " + (track.get("subtitle") or "")).lower()
+            if all(term in hay for term in terms):
+                rows.append(track)
+        return rows
+
     def run_search(self):
         query = self.query.strip()
         key = self.filter + "\n" + query
@@ -493,19 +536,23 @@ class App:
                 self.action("playall", page["type"], page["id"], entry["index"])
             else:
                 self.action("play", entry["id"])
+        elif entry["type"] == "local":
+            self.action("playlocal", entry["id"])
         else:
             self.open_page(entry)
 
     def set_tab(self, tab, typing=None):
-        """Show a tab. Search starts with the cursor in its box, unless you're
-        only passing through it (Tab, [ and ]), so those keys keep working."""
+        """Show a tab. Search and Local start with the cursor in the box, unless
+        you're only passing through (Tab, [ and ]), so those keys keep working."""
         self.tab = tab
         self.pages = []
-        self.typing = tab == "search" if typing is None else typing
+        self.typing = tab in ("search", "local") if typing is None else typing
         if tab == "home" and self.home is None:
             self.load_home()
         if tab == "library" and self.library is None:
             self.load_library()
+        if tab == "local":
+            self.load_local()
         if tab == "settings":
             self.load_account()
 
@@ -537,6 +584,14 @@ class App:
             return [{"title": "Up next", "items": rows}]
         if self.tab == "search":
             return self.search_sections if self.query.strip() else []
+        if self.tab == "local":
+            rows = self.local_rows()
+            total = len(self.local_tracks or [])
+            if not rows:
+                return []
+            title = (f"Local music · {len(rows)} of {total}" if self.local_query.strip()
+                     else f"Local music · {total}")
+            return [{"title": title, "items": rows}]
         if self.tab == "home":
             return (self.home or {}).get("sections", [])
         if self.tab == "library":
@@ -599,6 +654,8 @@ class App:
             self.draw_now(c, y, left, inner, bottom)
         elif self.tab == "search":
             self.draw_search(c, y, left, inner, bottom)
+        elif self.tab == "local":
+            self.draw_local(c, y, left, inner, bottom)
         elif self.tab == "settings":
             self.draw_settings(c, y, left, inner, bottom)
         else:
@@ -620,8 +677,8 @@ class App:
         return c
 
     def draw_tabs(self, c, y, x, width):
-        # The segmented control: Playing · Search · Saved · For you, Settings on the right.
-        seg = (width - 4) // 4
+        # The segmented control: Playing · Search · Saved · For you · Local, Settings on the right.
+        seg = (width - 4) // max(1, len(TABS))
         for i, (key, label) in enumerate(TABS):
             active = self.tab == key and not self.pages
             sx = x + i * seg
@@ -833,6 +890,35 @@ class App:
         self.filter = key
         self.run_search()
 
+    def draw_local(self, c, y, x, width, bottom):
+        # The filter box.
+        box = white(0.1) if self.typing else white(0.06)
+        c.put(y, x, CAP_LEFT, box)
+        c.fill(y, x + 1, width - 2, box)
+        c.put(y, x + width - 1, CAP_RIGHT, box)
+        c.put(y, x + 2, ICON["search"], white(0.45), bg=box)
+        if self.local_query:
+            shown = self.local_query[-(width - 8):]
+            end = c.put(y, x + 4, shown, WHITE, bg=box)
+        else:
+            end = c.put(y, x + 4, "Filter local music in ~/Music", white(0.38), bg=box) if not self.typing else x + 4
+        if self.typing and int(time.time() * 2) % 2 == 0:
+            c.put(y, min(end, x + width - 2), "▏", ACCENT, bg=box)
+        c.click(y, x, x + width, lambda: setattr(self, "typing", True))
+        y += 2
+        tracks = self.local_tracks
+        rows = self.local_rows()
+        if self.local_error:
+            c.put(y, x, clip(self.local_error, width), white(0.45))
+        elif tracks is None or (self.local_scanning and not tracks):
+            c.put(y, x, "Scanning ~/Music…", white(0.45))
+        elif not tracks:
+            c.put(y, x, clip("No supported audio files found in ~/Music. Add music there and reopen.", width), white(0.45))
+        elif not rows:
+            c.put(y, x, clip(f"No local songs match “{self.local_query.strip()}”", width), white(0.45))
+        else:
+            self.draw_list(c, y, x, width, bottom)
+
     def draw_page(self, c, y, x, width, bottom):
         page = self.pages[-1]
         self.draw_art(c, y, x, 12, 6, page.get("image"), page.get("title"), page.get("liked"))
@@ -921,7 +1007,7 @@ class App:
     def draw_entry(self, c, y, x, width, item, index, bottom, top):
         selected = self.view()["sel"] == index
         kind = item["type"]
-        playable = kind in ("song", "video")
+        playable = kind in ("song", "video", "local")
         current = item.get("current") if kind == "queue" else (
             playable and self.song and self.song.get("videoId") == item["id"])
         bg = white(0.1) if selected else (white(0.06) if kind == "queue" and current else None)
@@ -1064,8 +1150,10 @@ class App:
                     ("u", "up next"), ("←/→", "seek"), ("D", "dislike"), ("g/G", "top/end")]
         if self.tab == "search" and self.typing:
             return [("type", "to search"), ("tab", "filter"), ("↓", "results"), ("esc", "clear/leave")]
+        if self.tab == "local" and self.typing:
+            return [("type", "to filter"), ("↓", "songs"), ("esc", "clear/leave")]
         if self.tab == "settings":
-            return [("↑↓", "section"), ("←/→", "choose"), ("⏎", "apply"), ("1-4", "tabs"), ("q", "quit")]
+            return [("↑↓", "section"), ("←/→", "choose"), ("⏎", "apply"), ("1-5", "tabs"), ("q", "quit")]
         return [("j/k", "move"), ("⏎", "play/open"), ("a", "play next"), ("/", "search"), ("[ ]", "tabs"),
                 ("g/G", "top/end"), (",", "settings"), ("q", "quit")]
 
@@ -1103,11 +1191,13 @@ class App:
         self.message = "" if k not in ("l", "d") else self.message
         if self.tab == "search" and self.typing and not self.pages:
             return self.search_key(k)
+        if self.tab == "local" and self.typing and not self.pages:
+            return self.local_key(k)
         if k in ("q", "ctrl-c"):
             self.running = False
         elif self.status == "offline" and k == "enter":
             self.start_service()
-        elif k in ("1", "2", "3", "4"):
+        elif k in ("1", "2", "3", "4", "5"):
             self.set_tab(TABS[int(k) - 1][0])
         elif k == ",":
             self.set_tab("settings")
@@ -1170,8 +1260,8 @@ class App:
             self.toggle_saved()
         elif k == "a":
             item = self.selected()
-            if item and item["type"] in ("song", "video"):
-                self.action("add", item["id"])
+            if item and item["type"] in ("song", "video", "local"):
+                self.action("addlocal" if item["type"] == "local" else "add", item["id"])
         elif self.tab == "now" and not self.pages:
             self.queue_key(k)
 
@@ -1211,6 +1301,26 @@ class App:
         elif k == "h" and row == 3 and not self.account.get("loggedIn"):
             self.login = True  # pasting headers needs the plain terminal
 
+    def local_key(self, k):
+        if k == "ctrl-c":
+            self.running = False
+        elif k == "esc":
+            if self.local_query:
+                self.local_query = ""
+            else:
+                self.typing = False
+        elif k == "enter":
+            self.typing = False
+            rows = self.local_rows()
+            if rows:
+                self.action("playlocal", rows[0]["id"])
+        elif k == "down":
+            self.typing = False
+        elif k == "backspace":
+            self.local_query = self.local_query[:-1]
+        elif len(k) == 1 and k.isprintable():
+            self.local_query += k
+
     def search_key(self, k):
         if k == "ctrl-c":
             self.running = False
@@ -1247,7 +1357,7 @@ class App:
             return
         for cy, x0, x1, action, column in reversed(self.canvas.clicks):
             if cy == y and x0 <= x < x1:
-                if self.tab == "search" and not self.pages and y > 5:
+                if self.tab in ("search", "local") and not self.pages and y > 5:
                     self.typing = False
                 action(x) if column else action()
                 return

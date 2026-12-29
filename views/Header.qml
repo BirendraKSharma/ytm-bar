@@ -30,7 +30,7 @@ Item {
           id: tabButton
           required property var modelData
           readonly property bool active: app.tab === modelData.value && app.pages.length === 0
-          width: (segments.width - 6 - 2 * 3) / 4
+          width: (segments.width - 6 - 2 * Math.max(0, app.tabs.length - 1)) / Math.max(1, app.tabs.length)
           height: 30
           radius: 9
           color: active ? Theme.white(0.12) : "transparent"

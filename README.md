@@ -11,8 +11,9 @@ YouTube Music in the [Omarchy](https://omarchy.org/) bar — no app, no browser 
 
 A now-playing pill and a player popup that takes its colour from the cover:
 a waveform seek bar, the up-next queue as covers, search with moods and genres
-to browse, your saved music and playlists, likes, a sleep timer, equalizer and
-volume boost — plus `ytm-tui`, the same player in a terminal. Search and radio come from
+to browse, your saved music and playlists, local audio files in `~/Music`, likes,
+a sleep timer, equalizer and volume boost — plus `ytm-tui`, the same player in
+a terminal. Search and radio come from
 [ytmusicapi](https://github.com/sigma67/ytmusicapi); audio plays through
 [mpv](https://mpv.io/) + [yt-dlp](https://github.com/yt-dlp/yt-dlp) in a small
 user service.
@@ -78,9 +79,9 @@ seconds. No Chromium? Use **Paste headers** instead.
 **What's kept, and where.** The login (YouTube Music's cookies) is in
 `~/.config/ytm-bar/browser.json`. The sign-in window keeps its own Chromium
 profile in `~/.config/ytm-bar/chromium`, still signed in to your Google account,
-so it can sign you back in when YouTube ends the login. Recent searches and the
-queue are in `~/.local/state/ytm-bar`. Only you can read any of it (folders
-`0700`, files `0600`). Keep `~/.config/ytm-bar` out of backups or dotfiles you
+so it can sign you back in when YouTube ends the login. Recent searches, the
+queue and the cached local-music list are in `~/.local/state/ytm-bar`. Only you
+can read any of it (folders `0700`, files `0600`). Keep `~/.config/ytm-bar` out of backups or dotfiles you
 share. **Log out** (Settings, or `ytm-bar logout`) deletes the login and the
 Chromium profile. None of it leaves the machine, except in requests to YouTube
 Music.
@@ -106,6 +107,13 @@ Music.
 - **Search** — recent searches and mood and genre tiles before you type, then
   results by type. **Saved · For you** — your library and YouTube's picks.
   Click a song to play it; albums, artists, playlists and moods open as a page.
+- **Local** — audio files under `~/Music`, scanned recursively (`.aac`, `.aiff`,
+  `.alac`, `.flac`, `.m4a`, `.mp3`, `.ogg`, `.opus`, `.wav`, `.wma`; hidden
+  files and symlinks are skipped). Titles come from the filename and the folder
+  from the path. Type to filter, click a song to play it, or hover and click
+  to play next. Local files use the same player and queue, but have no YouTube
+  radio, lyrics, likes or playlist actions; a missing file is skipped when a
+  queue is restored.
 - **Playlists** — the playlist button next to the hearts adds the current song
   to one of your playlists, or to a new one; **Saved → New playlist** makes an
   empty one. New playlists are private. On someone else's playlist (say, from
@@ -140,8 +148,9 @@ are always at the bottom; the main ones:
 | `J` / `K` · `d` · `u` | move · remove · play next |
 | `+` / `-` · `m` · `e` | volume · mute · next eq preset |
 | `s` · `r` · `l` | shuffle · repeat · like |
-| `[` / `]` or `1`–`4` · `,` | previous / next tab · settings |
+| `[` / `]` or `1`–`5` · `,` | previous / next tab · settings |
 | `/` · `Esc` · `g` / `G` · `q` | type a search · leave the box or go back · top / end of a list · quit |
+| Local tab | type to filter · `Enter` plays the first match · `a` plays next |
 
 ## Command line
 
@@ -153,6 +162,7 @@ ytm-bar toggle | next | previous | like | shuffle | repeat
 ytm-bar search QUERY | play VIDEO_ID | volume PERCENT | sleep MINUTES|end|off
 ytm-bar playlists | newplaylist TITLE [VIDEO_ID] | addto PLAYLIST_ID VIDEO_ID
 ytm-bar save | unsave PLAYLIST_ID
+ytm-bar local | localscan | playlocal ID | addlocal ID
 ytm-bar song | queue | lyrics | stats | signin | logout  # ytm-bar --help for all
 ```
 

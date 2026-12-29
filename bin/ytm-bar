@@ -50,6 +50,10 @@ browsing and radio, mpv + yt-dlp for the audio.
   ytm-bar open TYPE ID    An album, artist, playlist or mood, as sections.
   ytm-bar play VIDEO_ID   Play a song now, followed by its radio.
   ytm-bar add VIDEO_ID    Queue a song to play next.
+  ytm-bar local           Local audio files in ~/Music, as the panel lists them.
+  ytm-bar localscan       Rescan ~/Music (only when files changed) and list them.
+  ytm-bar playlocal ID    Play a local file now.
+  ytm-bar addlocal ID     Queue a local file to play next.
   ytm-bar playall TYPE ID [INDEX]
                           Replace the queue with an album, playlist or an
                           artist's songs, starting at INDEX.
@@ -59,6 +63,7 @@ and "code" ("offline", "unauthorized", "failed") when it didn't work.
 The live now-playing display polls GET /song directly from Panel.qml.
 """
 
+import hashlib
 import hmac
 import json
 import os
@@ -113,6 +118,15 @@ SIGNIN_DONE_TITLE = "YouTube Music"
 STATE_FILE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "ytm-bar/state.json"
 # The queue and position, so a restart (or reboot) resumes where you left off.
 SESSION_FILE = STATE_FILE.parent / "session.json"
+# Local music: ~/Music, scanned recursively and remembered in the state folder.
+LOCAL_LIBRARY = STATE_FILE.parent / "local-library.json"
+LOCAL_EXT = (".aac", ".aiff", ".alac", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".wav", ".wma")
+LOCAL_MAX_BYTES = 8 * 1024 * 1024
+LOCAL_MAX_TRACKS = 20000
+LOCAL_MAX_DIRS = 20000
+LOCAL_MAX_PATH = 4096
+LOCAL_MAX_TITLE = 160
+LOCAL_ID = re.compile(r"local-[0-9a-f]{16}")
 SESSION_EVERY = 5  # seconds between saves while something is loaded
 SESSION_LIMIT = 200  # songs kept
 # In the private folder with the token, never a shared one like /tmp, where
@@ -212,6 +226,8 @@ USAGE = {
     "search": "Usage: ytm-bar search QUERY [--filter all|songs|videos|albums|artists|playlists]",
     "play": "Usage: ytm-bar play VIDEO_ID",
     "add": "Usage: ytm-bar add VIDEO_ID",
+    "playlocal": "Usage: ytm-bar playlocal ID",
+    "addlocal": "Usage: ytm-bar addlocal ID",
     "open": "Usage: ytm-bar open album|artist|playlist ID",
     "playall": "Usage: ytm-bar playall album|artist|playlist ID [INDEX]",
     "sleep": "Usage: ytm-bar sleep MINUTES|end|off",
@@ -228,7 +244,7 @@ USAGE = {
 }
 COMMANDS = {"song", "state", "queue", "lyrics", "toggle", "next", "previous", "like", "dislike",
             "shuffle", "repeat", "home", "library", "account", "login", "signin", "logout", "stats",
-            "playlists", "browse", "recent", "recentclear",
+            "playlists", "browse", "recent", "recentclear", "local", "localscan",
             "mute", "boost", "autopause", "lrclib", *USAGE}
 
 # Equalizer presets: gains in dB for five bands, as in the design.
@@ -670,6 +686,206 @@ def video_id_of(url):
     return match.group(1) if match else None
 
 
+# ---- Local files: ~/Music, scanned recursively and remembered in a cache.
+
+def music_root():
+    home = os.environ.get("HOME", "")
+    if not home.startswith("/"):
+        return None
+    return Path(home) / "Music"
+
+
+def clean_local_path(value):
+    """A local track path must be absolute, short, plain and an audio file."""
+    if not isinstance(value, str) or not value.startswith("/") or len(value) > LOCAL_MAX_PATH:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        return ""
+    if os.path.splitext(value)[1].lower() not in LOCAL_EXT:
+        return ""
+    return value
+
+
+def local_plain(text, limit):
+    cleaned = "".join(" " if (ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF) else ch
+                      for ch in str(text or ""))
+    return " ".join(cleaned.split())[:limit].strip()
+
+
+def local_title(path):
+    name = path.rsplit("/", 1)[-1]
+    stem = os.path.splitext(name)[0]
+    return local_plain(stem, LOCAL_MAX_TITLE) or local_plain(name, LOCAL_MAX_TITLE) or "Unknown track"
+
+
+def local_folder(path):
+    root = music_root()
+    if root is None:
+        return ""
+    try:
+        rel = os.path.relpath(os.path.dirname(path), str(root))
+    except ValueError:
+        return ""
+    if rel in (".", "") or rel.startswith(".."):
+        return ""
+    parts = [local_plain(part, 80) for part in rel.split(os.sep)]
+    return " · ".join(part for part in parts if part)[:LOCAL_MAX_TITLE * 2]
+
+
+def local_id(path):
+    return "local-" + hashlib.sha256(path.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def is_local_id(value):
+    return isinstance(value, str) and bool(LOCAL_ID.fullmatch(value))
+
+
+def local_row(path, title=""):
+    folder = local_folder(path)
+    return {"type": "local", "id": local_id(path), "title": title or local_title(path),
+            "subtitle": "Local file" + (" · " + folder if folder else ""), "length": "", "image": ""}
+
+
+def local_track(path, title=""):
+    return {"videoId": local_id(path), "title": title or local_title(path), "artist": "Local file",
+            "album": local_folder(path), "length": "", "duration": 0, "image": "", "like": None,
+            "local": True, "path": path}
+
+
+def local_under_root(path, root):
+    if root is None:
+        return False
+    try:
+        base = os.path.realpath(str(root))
+        target = os.path.realpath(path)
+        return os.path.commonpath([base, target]) == base
+    except (OSError, ValueError):
+        return False
+
+
+def local_signature(root):
+    """Hash every directory below `root` with its mtime: cheap to check, and
+    catches files added, removed or renamed without reading audio files."""
+    root = str(root)
+    if not os.path.isdir(root):
+        return "missing"
+    seen = []
+    stack = [root]
+    while stack and len(seen) < LOCAL_MAX_DIRS:
+        path = stack.pop()
+        try:
+            st = os.stat(path)
+            seen.append((path, st.st_mtime_ns))
+            with os.scandir(path) as entries:
+                for entry in sorted(entries, key=lambda item: item.name):
+                    if entry.name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    seen.sort()
+    digest = hashlib.sha256()
+    for path, mtime in seen:
+        digest.update(path.encode("utf-8", "surrogateescape"))
+        digest.update(b"\0")
+        digest.update(str(mtime).encode("ascii"))
+        digest.update(b"\0")
+    return f"{len(seen)}:{digest.hexdigest()}"
+
+
+def scan_local_music(root):
+    tracks = []
+    dirs = 0
+    stack = [str(root)]
+    while stack and len(tracks) < LOCAL_MAX_TRACKS and dirs < LOCAL_MAX_DIRS:
+        path = stack.pop()
+        dirs += 1
+        try:
+            with os.scandir(path) as entries:
+                for entry in sorted(entries, key=lambda item: item.name):
+                    if entry.name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    found = clean_local_path(entry.path)
+                    if found:
+                        tracks.append({"path": found, "title": local_title(found)})
+                        if len(tracks) >= LOCAL_MAX_TRACKS:
+                            break
+        except OSError:
+            continue
+    tracks.sort(key=lambda track: (track["title"].casefold(), track["path"].casefold()))
+    return tracks
+
+
+def read_local_cache():
+    try:
+        if LOCAL_LIBRARY.stat().st_size > LOCAL_MAX_BYTES:
+            return None
+        data = json.loads(LOCAL_LIBRARY.read_text())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    root = music_root()
+    tracks = []
+    raw = data.get("tracks")
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        path = clean_local_path(item.get("path"))
+        if not path or not local_under_root(path, root):
+            continue
+        title = local_plain(item.get("title"), LOCAL_MAX_TITLE) if isinstance(item.get("title"), str) else ""
+        tracks.append({"path": path, "title": title or local_title(path)})
+        if len(tracks) >= LOCAL_MAX_TRACKS:
+            break
+    signature = data.get("signature")
+    scanned_at = data.get("scannedAt")
+    return {"tracks": tracks,
+            "signature": signature[:200] if isinstance(signature, str) else "",
+            "scannedAt": int(scanned_at) if isinstance(scanned_at, int) and not isinstance(scanned_at, bool)
+                         and 0 <= scanned_at <= 4102444800 else 0}
+
+
+def local_rows(tracks):
+    return [local_row(track["path"], track.get("title") or "") for track in tracks or []]
+
+
+def find_local_track(track_id):
+    if not is_local_id(track_id):
+        return None
+    cache = read_local_cache()
+    if cache:
+        for track in cache["tracks"]:
+            if local_id(track["path"]) == track_id and os.path.isfile(track["path"]):
+                return track
+    root = music_root()
+    if root is not None and root.is_dir():
+        for track in scan_local_music(root):
+            if local_id(track["path"]) == track_id:
+                return track
+    return None
+
+
+def track_id_of_filename(filename):
+    if not isinstance(filename, str) or not filename:
+        return None
+    if filename.startswith("/") and clean_local_path(filename):
+        return local_id(filename)
+    return video_id_of(filename)
+
+
 # ---- The service: mpv over its JSON IPC socket.
 
 class Mpv:
@@ -947,13 +1163,14 @@ class Player:
         at = self.current_index(playlist)
         if mpv is None or at < 0:
             return False
-        ids = [video_id_of(item.get("filename")) for item in playlist[at:at + 1 + PRELOAD_AHEAD]]
+        ids = [track_id_of_filename(item.get("filename")) for item in playlist[at:at + 1 + PRELOAD_AHEAD]]
         now = time.time()
         # Kept: these, the song playing, and the one before it (for Previous).
-        before = video_id_of(playlist[at - 1].get("filename")) if at > 0 else None
-        forget_ytdl_answers(set(filter(None, ids + [before])), now)
+        before = track_id_of_filename(playlist[at - 1].get("filename")) if at > 0 else None
+        keep = {v for v in ids + [before] if v and not is_local_id(v)}
+        forget_ytdl_answers(keep, now)
         for video_id in ids[1:]:
-            if video_id and not ytdl_answer_fresh(video_id, now):
+            if video_id and not is_local_id(video_id) and not ytdl_answer_fresh(video_id, now):
                 save_ytdl_answer(video_id)
                 return True
         return False
@@ -963,11 +1180,12 @@ class Player:
             playlist, _ = self.playlist()
             if position is None or position < 0 or position >= len(playlist):
                 return
-            video_id = video_id_of(playlist[position].get("filename"))
-            if len(playlist) - position <= RADIO_AHEAD and video_id:
+            video_id = track_id_of_filename(playlist[position].get("filename"))
+            local = is_local_id(video_id)
+            if len(playlist) - position <= RADIO_AHEAD and video_id and not local:
                 self.extend_radio(video_id, playlist)
             track = self.tracks.get(video_id)
-            if video_id and self.logged_in and (track is None or track["like"] is None):
+            if video_id and not local and self.logged_in and (track is None or track["like"] is None):
                 self.fetch_track(video_id)
         except ApiError:
             pass
@@ -1001,16 +1219,24 @@ class Player:
 
     # -- What the panel reads.
 
+    def track_for_item(self, item):
+        filename = item.get("filename") or ""
+        video_id = track_id_of_filename(filename)
+        track = self.tracks.get(video_id) if video_id else None
+        if track is None and is_local_id(video_id) and clean_local_path(filename):
+            track = local_track(filename)
+        return track, video_id
+
     def current(self):
         playlist, mpv = self.playlist()
         index = self.current_index(playlist)
         if index < 0 or mpv.get("idle-active", False):
             return None, mpv
         item = playlist[index]
-        video_id = video_id_of(item.get("filename"))
-        track = self.tracks.get(video_id) or {
-            "videoId": video_id, "title": item.get("title") or mpv.get("media-title", ""),
-            "artist": "", "album": "", "length": "", "duration": 0, "image": "", "like": None}
+        track, video_id = self.track_for_item(item)
+        if track is None:
+            track = {"videoId": video_id, "title": item.get("title") or mpv.get("media-title", ""),
+                     "artist": "", "album": "", "length": "", "duration": 0, "image": "", "like": None}
         return track, mpv
 
     def song(self, args):
@@ -1023,6 +1249,7 @@ class Player:
             "artist": track["artist"],
             "album": track["album"],
             "imageSrc": track["image"],
+            "local": bool(track.get("local")),
             "songDuration": mpv.get("duration", 0) or track["duration"],
             "elapsedSeconds": self.elapsed(track["videoId"], mpv),
             "isPaused": mpv.get("pause", False),
@@ -1058,7 +1285,8 @@ class Player:
         start = max(0, self.current_index(playlist))
         rows = []
         for index, item in enumerate(playlist[start:start + QUEUE_LIMIT + 1], start):
-            track = self.tracks.get(video_id_of(item.get("filename"))) or {}
+            track, _ = self.track_for_item(item)
+            track = track or {}
             rows.append({
                 "index": index,
                 "title": track.get("title") or item.get("title") or item.get("filename"),
@@ -1106,6 +1334,62 @@ class Player:
             items = self.call("search", query, filter=filter_name, limit=FILTERS[filter_name][3])
         self.remember(items)
         return {"sections": search_sections(items, filter_name)}
+
+    # -- Local files in ~/Music.
+
+    def local(self, args):
+        cache = read_local_cache()
+        return {"tracks": local_rows(cache["tracks"]) if cache else [],
+                "scannedAt": cache["scannedAt"] if cache else 0, "root": "~/Music"}
+
+    def localscan(self, args):
+        root = music_root()
+        if root is None or not root.is_dir():
+            return {"tracks": [], "scannedAt": 0, "changed": False, "root": "~/Music"}
+        signature = local_signature(root)
+        cache = read_local_cache()
+        if cache is not None and cache["signature"] == signature:
+            return {"tracks": local_rows(cache["tracks"]), "scannedAt": cache["scannedAt"],
+                    "changed": False, "root": "~/Music"}
+        tracks = scan_local_music(root)
+        scanned_at = int(time.time())
+        if tracks:
+            try:
+                write_private(LOCAL_LIBRARY, json.dumps(
+                    {"v": 1, "signature": signature, "scannedAt": scanned_at, "tracks": tracks}))
+            except OSError:
+                pass
+        else:
+            try:
+                LOCAL_LIBRARY.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {"tracks": local_rows(tracks), "scannedAt": scanned_at, "changed": True, "root": "~/Music"}
+
+    def local_player_track(self, track_id):
+        found = find_local_track(track_id)
+        if not found or not os.path.isfile(found["path"]):
+            raise ApiError("failed", "That local song isn't in ~/Music any more")
+        track = local_track(found["path"], found.get("title") or "")
+        with self.lock:
+            self.tracks[track["videoId"]] = track
+        return track
+
+    def playlocal(self, args):
+        """Play a local file now, on its own (no YouTube radio follows)."""
+        track = self.local_player_track(args[0])
+        mpv = self.player()
+        with self.lock:
+            self.radio_seeds.discard(track["videoId"])
+        mpv.command("loadfile", track["path"], "replace")
+        mpv.set("pause", False)
+
+    def addlocal(self, args):
+        """Queue a local file to play next — or now, if nothing is playing."""
+        track = self.local_player_track(args[0])
+        mpv = self.player()
+        idle = self.current()[0] is None
+        mpv.command("loadfile", track["path"], "append-play" if idle else "insert-next")
 
     def home(self, args):
         stamp = self.auth_stamp()
@@ -1574,7 +1858,8 @@ class Player:
         playlist, _ = self.playlist()
         at = self.current_index(playlist)
         if at >= len(playlist) - 1 and self.repeat == "NONE":
-            self.extend_radio(track["videoId"], playlist)
+            if not track.get("local") and not is_local_id(track.get("videoId")):
+                self.extend_radio(track["videoId"], playlist)
             if len(self.playlist()[0]) <= at + 1:
                 raise ApiError("failed", "That's the end of the queue")
         mpv.command("playlist-next")
@@ -1593,6 +1878,8 @@ class Player:
         track, _ = self.current()
         if track is None:
             return
+        if track.get("local") or is_local_id(track.get("videoId")):
+            raise ApiError("failed", "Local files can't be liked")
         if not self.logged_in:
             raise ApiError("unauthorized", "Log in (Settings) to like songs")
         new = "INDIFFERENT" if track.get("like") == rating else rating
@@ -1712,6 +1999,8 @@ class Player:
             track = self.current()[0]
             if track is None:
                 raise ApiError("failed", "Nothing playing")
+            if track.get("local") or is_local_id(track.get("videoId")):
+                raise ApiError("failed", "Lyrics aren't available for local files")
             video_id = track["videoId"]
         if not re.fullmatch(r"[\w-]{11}", video_id):
             raise ApiError("failed", "Usage: ytm-bar lyrics [VIDEO_ID]")
@@ -1790,10 +2079,15 @@ class Player:
             return
         playlist = mpv.get("playlist", [])
         index = self.current_index(playlist)
-        ids = [video_id_of(item.get("filename")) for item in playlist]
+        pairs = [(i, track_id_of_filename(item.get("filename"))) for i, item in enumerate(playlist)]
+        pairs = [(i, tid) for i, tid in pairs if tid]
+        current_at = next((k for k, (i, _) in enumerate(pairs) if i == index), -1)
+        if current_at < 0:
+            return
         # Keep up to SESSION_LIMIT songs around the current one.
-        first = max(0, min(index - SESSION_LIMIT // 4, len(ids) - SESSION_LIMIT))
-        ids, index = ids[first:first + SESSION_LIMIT], index - first
+        first = max(0, min(current_at - SESSION_LIMIT // 4, len(pairs) - SESSION_LIMIT))
+        chosen = pairs[first:first + SESSION_LIMIT]
+        ids, index = [tid for _, tid in chosen], current_at - first
         session = json.dumps({
             "queue": ids, "index": index,
             "position": round(mpv.get("time-pos", 0) or 0, 1),
@@ -1812,17 +2106,44 @@ class Player:
         """Load the saved queue, paused at the saved position."""
         try:
             session = json.loads(SESSION_FILE.read_text())
-            ids = [v for v in session["queue"] if isinstance(v, str) and re.fullmatch(r"[\w-]{11}", v)]
+            raw_ids = session["queue"]
             index = int(session["index"])
             position = max(0.0, float(session.get("position", 0)))
         except (OSError, ValueError, KeyError, TypeError):
             return
-        if not ids or not 0 <= index < len(ids):
+        if not isinstance(raw_ids, list) or not 0 <= index < len(raw_ids):
             return
+        saved_tracks = session.get("tracks") if isinstance(session.get("tracks"), dict) else {}
+        mapped = []  # (old index, id), skipping local files that have gone away
+        locals_ = {}
+        for i, value in enumerate(raw_ids):
+            if not isinstance(value, str):
+                continue
+            if re.fullmatch(r"[\w-]{11}", value):
+                mapped.append((i, value))
+            elif is_local_id(value):
+                track = saved_tracks.get(value)
+                if not isinstance(track, dict) or not track.get("local"):
+                    continue
+                path = clean_local_path(track.get("path"))
+                if not path or not local_under_root(path, music_root()) or not os.path.isfile(path):
+                    continue
+                title = local_plain(track.get("title"), LOCAL_MAX_TITLE) if isinstance(track.get("title"), str) else ""
+                locals_[value] = (path, title)
+                mapped.append((i, value))
+        if not mapped:
+            return
+        ids = {video_id for _, video_id in mapped}
+        current_at = next((k for k, (old_i, _) in enumerate(mapped) if old_i == index), None)
+        if current_at is None:  # the current local file is gone: the next one, or the last
+            current_at = next((k for k, (old_i, _) in enumerate(mapped) if old_i > index), len(mapped) - 1)
+        resumes = mapped[current_at][0] == index
         with self.lock:
-            for video_id, track in (session.get("tracks") or {}).items():
-                if isinstance(track, dict) and video_id in ids:
+            for video_id, track in saved_tracks.items():
+                if isinstance(track, dict) and video_id in ids and not is_local_id(video_id):
                     self.tracks.setdefault(video_id, track)
+            for video_id, (path, title) in locals_.items():
+                self.tracks[video_id] = local_track(path, title)
             self.shuffle = bool(session.get("shuffle"))
             if session.get("repeat") in REPEAT_MODES:
                 self.repeat = session["repeat"]
@@ -1831,11 +2152,13 @@ class Player:
                 return  # something started playing meanwhile
             mpv.set("pause", True)
             self.apply_repeat()
-            for i, video_id in enumerate(ids):
-                options = f"start={position}" if i == index else ""
-                mpv.command("loadfile", WATCH_URL + video_id, "append", -1, options)
-            mpv.set("playlist-pos", index)
-            self._resuming = (ids[index], position)
+            for old_i, video_id in mapped:
+                options = f"start={position}" if resumes and old_i == index else ""
+                track = self.tracks.get(video_id) or {}
+                source = track["path"] if track.get("local") and track.get("path") else WATCH_URL + video_id
+                mpv.command("loadfile", source, "append", -1, options)
+            mpv.set("playlist-pos", current_at)
+            self._resuming = (mapped[current_at][1], position) if resumes else None
         self._session = ""
 
     # -- Editing the queue (indexes are mpv playlist positions).
@@ -1898,7 +2221,7 @@ class Player:
         if command == "recentadd" and not (args and str(args[0]).strip()):
             raise ApiError("failed", USAGE[command])
         if (command == "newplaylist" and not (args and str(args[0]).strip())) or (command == "addto" and len(args) < 2) \
-                or (command in ("save", "unsave") and not (args and args[0])):
+                or (command in ("save", "unsave", "playlocal", "addlocal") and not (args and args[0])):
             raise ApiError("failed", USAGE[command])
         return handler(args)
 
@@ -2279,7 +2602,7 @@ def run(command, args):
         if not query or (filter_name != "all" and filter_name not in FILTERS):
             raise ApiError("failed", USAGE["search"])
         args = [query, filter_name]
-    elif command in ("play", "add") and not (args and args[0]):
+    elif command in ("play", "add", "playlocal", "addlocal") and not (args and args[0]):
         raise ApiError("failed", USAGE[command])
     elif command == "newplaylist" and not (args and args[0].strip()):
         raise ApiError("failed", USAGE["newplaylist"])
@@ -2296,7 +2619,8 @@ def run(command, args):
     elif command == "login":
         args = [read_headers()]
     slow = command in ("search", "home", "library", "open", "playall", "login", "account",
-                       "playlists", "newplaylist", "addto", "save", "unsave", "browse")
+                       "playlists", "newplaylist", "addto", "save", "unsave", "browse",
+                       "local", "localscan")
     if command == "signin":
         result = request("POST", "/signin", {"args": []}, timeout=10)
         if not result.get("ok"):
